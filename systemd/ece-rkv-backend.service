@@ -1,0 +1,18 @@
+[Unit]
+Description=ECE-RKV Backend (Node/Express)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ece-hod-office
+Group=ece-hod-office
+Environment=HOME=/home/ece-hod-office
+Environment=NVM_DIR=/home/ece-hod-office/.nvm
+WorkingDirectory=/home/ece-hod-office/ECE-RKV/backend
+ExecStart=/usr/bin/env bash -lc '/home/ece-hod-office/ECE-RKV/scripts/start-backend.sh'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

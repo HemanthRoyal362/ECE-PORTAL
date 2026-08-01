@@ -1,0 +1,1029 @@
+diff --git a/.env.example b/.env.example
+deleted file mode 100644
+index d59350f..0000000
+--- a/.env.example
++++ /dev/null
+@@ -1,10 +0,0 @@
+-# Frontend environment variables
+-# Must be full backend API URL (include /api), e.g. https://api.example.com/api
+-VITE_API_URL=
+-
+-# Supabase Auth (Google OAuth)
+-VITE_SUPABASE_URL=
+-VITE_SUPABASE_ANON_KEY=
+-
+-# Publicly reachable backend URL
+-API_BASE_URL=
+diff --git a/backend/routes/auth.js b/backend/routes/auth.js
+index 1e3c421..21490e9 100644
+--- a/backend/routes/auth.js
++++ b/backend/routes/auth.js
+@@ -259,20 +259,125 @@ const issueLoginOtp = async (user) => {
+   await sendOTPEmail(user.email, otp);
+ };
+ 
++const getGraduationYear = (user) => {
++  const existingYear = Number(user?.graduation_year ?? user?.graduationYear);
++  if (Number.isFinite(existingYear) && existingYear >= 1900) {
++    return existingYear;
++  }
++
++  return new Date().getFullYear();
++};
++
++const isGraduatedStudent = (user) => {
++  if (normalizeRole(user?.role) !== 'student') {
++    return false;
++  }
++
++  const year = Number(user?.year);
++  const section = String(user?.section || '').trim().toUpperCase();
++
++  return (Number.isFinite(year) && year >= 5) || section === 'GRADUATED';
++};
++
++const ensureAlumniProfile = async (userId, graduationYear) => {
++  const [profileRows] = await executeQuery(
++    'SELECT id FROM alumni_profiles WHERE user_id = ?',
++    [userId]
++  );
++
++  if (profileRows?.length) {
++    await executeQuery(
++      `UPDATE alumni_profiles
++       SET graduation_year = COALESCE(graduation_year, ?),
++           verification_status = 'approved',
++           verified_at = COALESCE(verified_at, CURRENT_TIMESTAMP),
++           profile_visibility = COALESCE(profile_visibility, 'visible_to_students_staff'),
++           contact_visibility = COALESCE(contact_visibility, 'opt_in'),
++           is_available_for_mentoring = COALESCE(is_available_for_mentoring, 1),
++           allow_email = COALESCE(allow_email, 0),
++           allow_phone = COALESCE(allow_phone, 0),
++           updated_at = CURRENT_TIMESTAMP
++       WHERE user_id = ?`,
++      [graduationYear, userId]
++    );
++    return;
++  }
++
++  await executeQuery(
++    `INSERT INTO alumni_profiles (
++       user_id,
++       graduation_year,
++       verification_status,
++       verified_at,
++       profile_visibility,
++       contact_visibility,
++       is_available_for_mentoring,
++       allow_email,
++       allow_phone,
++       created_at,
++       updated_at
++     ) VALUES (?, ?, 'approved', CURRENT_TIMESTAMP, 'visible_to_students_staff', 'opt_in', 1, 0, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
++    [userId, graduationYear]
++  );
++};
++
++const prepareAuthenticatedUser = async (user) => {
++  if (!isGraduatedStudent(user)) {
++    return { user, alumniProfileNeedsSetup: false };
++  }
++
++  const userId = Number(user?.id);
++  if (Number.isNaN(userId)) {
++    return { user, alumniProfileNeedsSetup: false };
++  }
++
++  const graduationYear = getGraduationYear(user);
++  await executeQuery(
++    `UPDATE users
++     SET role = 'alumni',
++         year = NULL,
++         semester = NULL,
++         section = NULL,
++         graduation_year = COALESCE(graduation_year, ?)
++     WHERE id = ? AND role = 'student'`,
++    [graduationYear, userId]
++  );
++  await ensureAlumniProfile(userId, graduationYear);
++
++  const [updatedRows] = await executeQuery('SELECT * FROM users WHERE id = ?', [userId]);
++  const updatedUser = updatedRows?.[0] || {
++    ...user,
++    role: 'alumni',
++    year: null,
++    semester: null,
++    section: null,
++    graduation_year: user.graduation_year || graduationYear,
++  };
++
++  return { user: updatedUser, alumniProfileNeedsSetup: true };
++};
++
+ const sendLoginSuccess = async (res, user, options = {}) => {
+   const message = options.message || 'Login successful';
+   const provider = options.provider || 'password';
+   const req = options.req;
++  const {
++    user: authenticatedUser,
++    alumniProfileNeedsSetup,
++  } = await prepareAuthenticatedUser(user);
+ 
+-  const token = buildAppToken(user);
++  const token = buildAppToken(authenticatedUser);
+   if (!token) {
+     return res.status(500).json({ error: 'Invalid user ID' });
+   }
+ 
+-  const userWithoutPassword = await buildUserPayload(user);
++  const userWithoutPassword = await buildUserPayload(authenticatedUser);
++  if (alumniProfileNeedsSetup) {
++    userWithoutPassword.alumniProfileNeedsSetup = true;
++  }
+ 
+   if (req) {
+-    sendLoginAlerts(user, req, provider).catch((error) => {
++    sendLoginAlerts(authenticatedUser, req, provider).catch((error) => {
+       console.error('Login alert dispatch failed:', error);
+     });
+   }
+@@ -441,10 +546,29 @@ router.post('/verify-login-otp', async (req, res, next) => {
+ });
+ 
+ // Refresh JWT
+-router.get('/refresh', authenticateToken, (req, res) => {
+-  const { id, email, role } = req.user;
+-  const token = jwt.sign({ id, email, role }, jwtSecret, { expiresIn: '24h' });
+-  res.json({ token });
++router.get('/refresh', authenticateToken, async (req, res, next) => {
++  try {
++    const [rows] = await executeQuery('SELECT * FROM users WHERE id = ?', [req.user.id]);
++    const currentUser = rows?.[0] || req.user;
++    const {
++      user: authenticatedUser,
++      alumniProfileNeedsSetup,
++    } = await prepareAuthenticatedUser(currentUser);
++    const token = buildAppToken(authenticatedUser);
++    if (!token) {
++      return res.status(500).json({ error: 'Invalid user ID' });
++    }
++
++    const userPayload = await buildUserPayload(authenticatedUser);
++    if (alumniProfileNeedsSetup) {
++      userPayload.alumniProfileNeedsSetup = true;
++    }
++
++    res.json({ token, user: userPayload });
++  } catch (error) {
++    console.error('Auth refresh error:', error);
++    next(error);
++  }
+ });
+ 
+ router.post('/request-reset', async (req, res, next) => {
+diff --git a/backend/routes/classes.js b/backend/routes/classes.js
+index 939aec5..1eef788 100644
+--- a/backend/routes/classes.js
++++ b/backend/routes/classes.js
+@@ -75,11 +75,12 @@ router.get('/', authenticateToken, async (req, res, next) => {
+       FROM classes c
+       LEFT JOIN users h ON c.hod_id = h.id
+       LEFT JOIN (
+-        SELECT year, semester, section, COUNT(*) AS total_strength
+-        FROM users
+-        WHERE role = 'student'
+-        GROUP BY year, semester, section
+-      ) s ON c.year = s.year AND c.semester = s.semester AND c.section = s.section
++        SELECT sc.class_id, COUNT(*) AS total_strength
++        FROM student_classes sc
++        JOIN users u ON u.id = sc.student_id
++        WHERE u.role = 'student'
++        GROUP BY sc.class_id
++      ) s ON c.id = s.class_id
+       ORDER BY c.year, c.semester, c.section
+     `;
+     
+@@ -207,11 +208,12 @@ router.post('/', authenticateToken, requireRole(['admin', 'hod']), async (req, r
+         FROM classes c
+         LEFT JOIN users h ON c.hod_id = h.id
+         LEFT JOIN (
+-          SELECT year, semester, section, COUNT(*) AS total_strength
+-          FROM users
+-          WHERE role = 'student'
+-          GROUP BY year, semester, section
+-        ) s ON c.year = s.year AND c.semester = s.semester AND c.section = s.section
++          SELECT sc.class_id, COUNT(*) AS total_strength
++          FROM student_classes sc
++          JOIN users u ON u.id = sc.student_id
++          WHERE u.role = 'student'
++          GROUP BY sc.class_id
++        ) s ON c.id = s.class_id
+         WHERE c.id = ?
+       `,
+         [newId]
+@@ -248,11 +250,12 @@ router.get('/:classId', authenticateToken, async (req, res, next) => {
+       FROM classes c
+       LEFT JOIN users h ON c.hod_id = h.id
+       LEFT JOIN (
+-        SELECT year, semester, section, COUNT(*) AS total_strength
+-        FROM users
+-        WHERE role = 'student'
+-        GROUP BY year, semester, section
+-      ) s ON c.year = s.year AND c.semester = s.semester AND c.section = s.section
++        SELECT sc.class_id, COUNT(*) AS total_strength
++        FROM student_classes sc
++        JOIN users u ON u.id = sc.student_id
++        WHERE u.role = 'student'
++        GROUP BY sc.class_id
++      ) s ON c.id = s.class_id
+       WHERE c.id = ?
+     `;
+ 
+diff --git a/src/components/classes/ClassManagement.tsx b/src/components/classes/ClassManagement.tsx
+index 271ec7c..c2c4493 100644
+--- a/src/components/classes/ClassManagement.tsx
++++ b/src/components/classes/ClassManagement.tsx
+@@ -283,6 +283,24 @@ const ClassManagement: React.FC = () => {
+       : 'bg-amber-100 text-amber-800 dark:bg-amber-900 dark:text-amber-200';
+   };
+ 
++  const isGraduatedClass = (cls: Class) => cls.year === 5 || cls.section?.toUpperCase() === 'GRADUATED';
++
++  const getYearLabel = (cls: Class) => {
++    if (isGraduatedClass(cls)) return 'Graduated';
++    return String(cls.year);
++  };
++
++  const getClassName = (cls: Class) => {
++    if (isGraduatedClass(cls)) return 'Graduated Students';
++    const suffix = cls.year === 1 ? 'st' : cls.year === 2 ? 'nd' : cls.year === 3 ? 'rd' : 'th';
++    return `ECE ${cls.year}${suffix} Year`;
++  };
++
++  const getSectionLabel = (cls: Class) => {
++    if (isGraduatedClass(cls)) return 'Graduated';
++    return cls.section;
++  };
++
+   // Show loader or error if needed
+   if (loading)
+     return (
+@@ -365,14 +383,18 @@ const ClassManagement: React.FC = () => {
+                     className="cursor-pointer hover:bg-stone-200 dark:hover:bg-gray-800 transition-colors duration-150"
+                     onClick={() => handleClassClick(cls)}
+                   >
+-                    <TableCell className="font-medium text-gray-900 dark:text-stone-100">{cls.year}</TableCell>
++                    <TableCell className="font-medium text-gray-900 dark:text-stone-100">{getYearLabel(cls)}</TableCell>
+                     <TableCell>
+-                      <span className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-semibold ${getSemesterColor(cls.semester)}`}>
+-                        Semester {cls.semester}
++                      <span className={`inline-flex items-center px-3 py-1 rounded-full text-sm font-semibold ${
++                        isGraduatedClass(cls)
++                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900 dark:text-emerald-200'
++                          : getSemesterColor(cls.semester)
++                      }`}>
++                        {isGraduatedClass(cls) ? 'Completed' : `Semester ${cls.semester}`}
+                       </span>
+                     </TableCell>
+-                    <TableCell>{`ECE ${cls.year}${cls.year === 1 ? 'st' : cls.year === 2 ? 'nd' : cls.year === 3 ? 'rd' : 'th'} Year`}</TableCell>
+-                    <TableCell>{cls.section}</TableCell>
++                    <TableCell>{getClassName(cls)}</TableCell>
++                    <TableCell>{getSectionLabel(cls)}</TableCell>
+                     <TableCell className="text-right">{cls.totalStrength}</TableCell>
+                     {!isProfessor && (
+                       <TableCell className="text-center" onClick={(e) => e.stopPropagation()}>
+diff --git a/src/components/dashboard/HodDashboard.tsx b/src/components/dashboard/HodDashboard.tsx
+index 1d8ff78..59beff0 100644
+--- a/src/components/dashboard/HodDashboard.tsx
++++ b/src/components/dashboard/HodDashboard.tsx
+@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
+ import { useNavigate } from 'react-router-dom';
+ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+ import { Button } from '@/components/ui/button';
+-import { Progress } from '@/components/ui/progress';
+ import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar';
+ import { Badge } from '@/components/ui/badge';
+ import {
+@@ -24,6 +23,7 @@ import {
+ import {
+   BarChart,
+   Bar,
++  Cell,
+   XAxis,
+   YAxis,
+   CartesianGrid,
+@@ -34,7 +34,7 @@ import { useAuth } from '@/contexts/AuthContext';
+ import { useProfileImageSrc } from '@/hooks/useProfileImageSrc';
+ import loaderMp4 from '@/Assets/loader.mp4';
+ import { formatISTDateTime, getISTHour } from '@/utils/date';
+-import { StaggerContainer, StaggerItem, CountUp, PageTransition, FadeIn } from '@/components/ui/animations';
++import { StaggerContainer, StaggerItem, CountUp, PageTransition } from '@/components/ui/animations';
+ 
+ interface RealtimeResponse {
+   generatedAt: string;
+@@ -73,6 +73,11 @@ interface RecentActivity {
+   created_at: string;
+ }
+ 
++interface EnrollmentDatum {
++  year: string;
++  students: number;
++}
++
+ interface ParsedActivityDetails {
+   actor?: string;
+   student?: string;
+@@ -85,12 +90,30 @@ interface ParsedActivityDetails {
+ }
+ 
+ const pageTheme = {
+-  background: '#fbf4ea',
+-  cardBorder: '#f0d6d2',
++  background: 'linear-gradient(135deg, #f5f8fc 0%, #fff7ed 46%, #effaf5 100%)',
++  hero: 'linear-gradient(135deg, #7f1d1d 0%, #9f1239 44%, #1e3a8a 100%)',
+ };
+ 
++const chartBarColors = ['#7f1d1d', '#1d4ed8', '#047857', '#d97706', '#7c3aed'];
++
+ const formatPercent = (value: number | null | undefined) => `${Number(value || 0).toFixed(0)}%`;
+ 
++const clampPercent = (value: number | null | undefined) => {
++  const numericValue = Number(value ?? 0);
++  if (!Number.isFinite(numericValue)) return 0;
++  return Math.min(100, Math.max(0, numericValue));
++};
++
++const formatYearLabel = (value: string | number | null | undefined) => {
++  const year = String(value ?? '').trim();
++  if (!year) return 'Unknown';
++  if (year === '1') return '1st Year';
++  if (year === '2') return '2nd Year';
++  if (year === '3') return '3rd Year';
++  if (year === '4') return '4th Year';
++  return `Year ${year}`;
++};
++
+ const formatActivityTime = (value: string) => {
+   return formatISTDateTime(value, {
+     day: '2-digit',
+@@ -156,6 +179,7 @@ const HodDashboard: React.FC = () => {
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const [realtime, setRealtime] = useState<RealtimeResponse | null>(null);
++  const [enrollmentData, setEnrollmentData] = useState<EnrollmentDatum[]>([]);
+   const [activities, setActivities] = useState<RecentActivity[]>([]);
+ 
+   const getGreeting = () => {
+@@ -180,9 +204,10 @@ const HodDashboard: React.FC = () => {
+ 
+       try {
+         const headers = { Authorization: `Bearer ${token}` };
+-        const [realtimeResponse, activityResponse] = await Promise.all([
++        const [realtimeResponse, activityResponse, enrollmentResponse] = await Promise.all([
+           fetch(`${apiBase}/analytics/realtime`, { headers }),
+           fetch(`${apiBase}/analytics/activities`, { headers }),
++          fetch(`${apiBase}/analytics/enrollment`, { headers }),
+         ]);
+ 
+         if (!realtimeResponse.ok) {
+@@ -192,6 +217,23 @@ const HodDashboard: React.FC = () => {
+         const realtimePayload = (await realtimeResponse.json()) as RealtimeResponse;
+         setRealtime(realtimePayload);
+ 
++        if (enrollmentResponse.ok) {
++          const enrollmentPayload = (await enrollmentResponse.json()) as Array<{
++            year: string | number | null;
++            students: string | number | null;
++          }>;
++          setEnrollmentData(
++            Array.isArray(enrollmentPayload)
++              ? enrollmentPayload.map((item) => ({
++                  year: formatYearLabel(item.year),
++                  students: Number(item.students ?? 0),
++                }))
++              : []
++          );
++        } else {
++          setEnrollmentData([]);
++        }
++
+         if (activityResponse.ok) {
+           const activityPayload = (await activityResponse.json()) as RecentActivity[];
+           setActivities(Array.isArray(activityPayload) ? activityPayload.slice(0, 8) : []);
+@@ -222,7 +264,7 @@ const HodDashboard: React.FC = () => {
+   }, [authLoading, fetchDashboard, user]);
+ 
+   const overview = realtime?.overview;
+-  const yearWiseData = realtime?.charts.yearPerformance ?? [];
++  const yearWiseData = enrollmentData;
+ 
+   const headerStats = useMemo(
+     () => [
+@@ -230,25 +272,33 @@ const HodDashboard: React.FC = () => {
+         label: "Today's Attendance",
+         value: formatPercent(overview?.todayAttendance ?? overview?.avgAttendance),
+         icon: Calendar,
+-        color: 'text-blue-600',
++        iconColor: 'text-cyan-200',
++        valueColor: 'text-white',
++        border: 'border-cyan-200/25',
+       },
+       {
+         label: 'Pending Approvals',
+         value: String(overview?.pendingApprovals ?? 0),
+         icon: Clock3,
+-        color: 'text-amber-600',
++        iconColor: 'text-amber-200',
++        valueColor: 'text-amber-50',
++        border: 'border-amber-200/25',
+       },
+       {
+         label: 'Active Complaints',
+         value: String(overview?.activeComplaints ?? 0),
+         icon: AlertCircle,
+-        color: 'text-rose-600',
++        iconColor: 'text-rose-200',
++        valueColor: 'text-rose-50',
++        border: 'border-rose-200/25',
+       },
+       {
+         label: 'Dept. Ranking',
+         value: `#${overview?.departmentRank ?? 2}`,
+         icon: Crown,
+-        color: 'text-violet-600',
++        iconColor: 'text-violet-200',
++        valueColor: 'text-violet-50',
++        border: 'border-violet-200/25',
+       },
+     ],
+     [overview]
+@@ -261,36 +311,40 @@ const HodDashboard: React.FC = () => {
+         value: String(overview?.totalStudents ?? 0),
+         subtitle: 'Enrolled in department',
+         icon: Users,
+-        border: 'border-l-blue-500',
++        accentLine: 'bg-gradient-to-r from-blue-600 to-cyan-500',
+         iconBg: 'bg-blue-50',
+-        iconColor: 'text-blue-600',
++        iconColor: 'text-blue-700',
++        valueColor: 'text-blue-950',
+       },
+       {
+         title: 'Active Professors',
+         value: String(overview?.totalProfessors ?? 0),
+         subtitle: 'Faculty members',
+         icon: GraduationCap,
+-        border: 'border-l-emerald-500',
++        accentLine: 'bg-gradient-to-r from-emerald-600 to-teal-400',
+         iconBg: 'bg-emerald-50',
+-        iconColor: 'text-emerald-600',
++        iconColor: 'text-emerald-700',
++        valueColor: 'text-emerald-950',
+       },
+       {
+         title: 'Active Classes',
+         value: String(overview?.totalClasses ?? 0),
+         subtitle: 'This semester',
+         icon: BookOpen,
+-        border: 'border-l-violet-500',
++        accentLine: 'bg-gradient-to-r from-violet-600 to-fuchsia-400',
+         iconBg: 'bg-violet-50',
+-        iconColor: 'text-violet-600',
++        iconColor: 'text-violet-700',
++        valueColor: 'text-violet-950',
+       },
+       {
+         title: 'Courses',
+         value: String(overview?.totalSubjects ?? 0),
+         subtitle: 'Offered currently',
+         icon: FileText,
+-        border: 'border-l-amber-500',
++        accentLine: 'bg-gradient-to-r from-amber-500 to-orange-500',
+         iconBg: 'bg-amber-50',
+-        iconColor: 'text-amber-600',
++        iconColor: 'text-amber-700',
++        valueColor: 'text-amber-950',
+       },
+     ],
+     [overview]
+@@ -302,48 +356,54 @@ const HodDashboard: React.FC = () => {
+       description: 'Record daily attendance',
+       icon: Calendar,
+       path: '/dashboard/attendance',
+-      iconBg: 'bg-[#eef4ff]',
+-      iconColor: 'text-[#3b82f6]',
++      iconBg: 'bg-blue-50',
++      iconColor: 'text-blue-700',
++      hover: 'hover:border-blue-200 hover:bg-blue-50/60',
+     },
+     {
+       label: 'Upload Marks',
+       description: 'Update exam scores',
+       icon: FileText,
+       path: '/dashboard/marks?tab=upload',
+-      iconBg: 'bg-[#fff6e6]',
+-      iconColor: 'text-[#d08a00]',
++      iconBg: 'bg-amber-50',
++      iconColor: 'text-amber-700',
++      hover: 'hover:border-amber-200 hover:bg-amber-50/60',
+     },
+     {
+       label: 'Manage Classes',
+       description: 'Classes & sections',
+       icon: BookOpen,
+       path: '/dashboard/classes',
+-      iconBg: 'bg-[#f4edff]',
+-      iconColor: 'text-[#8b5cf6]',
++      iconBg: 'bg-violet-50',
++      iconColor: 'text-violet-700',
++      hover: 'hover:border-violet-200 hover:bg-violet-50/60',
+     },
+     {
+       label: 'View Analytics',
+       description: 'Performance insights',
+       icon: BarChart3,
+       path: '/dashboard/analytics',
+-      iconBg: 'bg-[#eafaf3]',
+-      iconColor: 'text-[#059669]',
++      iconBg: 'bg-emerald-50',
++      iconColor: 'text-emerald-700',
++      hover: 'hover:border-emerald-200 hover:bg-emerald-50/60',
+     },
+     {
+       label: 'Announcements',
+       description: 'Post updates',
+       icon: Megaphone,
+       path: '/dashboard/announcements',
+-      iconBg: 'bg-[#fff0f3]',
+-      iconColor: 'text-[#e11d48]',
++      iconBg: 'bg-rose-50',
++      iconColor: 'text-rose-700',
++      hover: 'hover:border-rose-200 hover:bg-rose-50/60',
+     },
+     {
+       label: 'Manage Faculty',
+       description: 'Faculty directory',
+       icon: ClipboardCheck,
+       path: '/dashboard/users',
+-      iconBg: 'bg-[#ecfeff]',
+-      iconColor: 'text-[#0f766e]',
++      iconBg: 'bg-cyan-50',
++      iconColor: 'text-cyan-700',
++      hover: 'hover:border-cyan-200 hover:bg-cyan-50/60',
+     },
+   ];
+ 
+@@ -358,14 +418,14 @@ const HodDashboard: React.FC = () => {
+         className="w-32 h-32 object-contain mb-4 rounded-lg shadow-lg"
+         aria-label="Loading animation"
+       />
+-      <div className="font-semibold text-lg tracking-wide text-[#8b0000]">Loading HOD Dashboard...</div>
+-      <div className="text-sm mt-1 text-[#a52a2a]">Fetching real-time metrics</div>
++      <div className="font-semibold text-lg tracking-wide text-[#7f1d1d]">Loading HOD Dashboard...</div>
++      <div className="text-sm mt-1 text-blue-800">Fetching real-time metrics</div>
+     </div>
+   );
+ 
+   if (authLoading || loading) {
+     return (
+-      <div className="flex items-center justify-center min-h-screen" style={{ backgroundColor: pageTheme.background }}>
++      <div className="flex items-center justify-center min-h-screen" style={{ background: pageTheme.background }}>
+         <Loader />
+       </div>
+     );
+@@ -382,40 +442,63 @@ const HodDashboard: React.FC = () => {
+         hour12: true,
+       })
+     : 'just now';
++  const performanceRows = [
++    {
++      label: 'Average Attendance',
++      value: clampPercent(overview?.avgAttendance),
++      textColor: 'text-blue-700',
++      barColor: 'bg-gradient-to-r from-blue-600 to-cyan-500',
++      trackColor: 'bg-blue-50',
++    },
++    {
++      label: 'Pass Rate',
++      value: clampPercent(overview?.passRate),
++      textColor: 'text-emerald-700',
++      barColor: 'bg-gradient-to-r from-emerald-600 to-teal-400',
++      trackColor: 'bg-emerald-50',
++    },
++    {
++      label: 'Internship Approval',
++      value: clampPercent(overview?.internshipApprovalRate),
++      textColor: 'text-amber-700',
++      barColor: 'bg-gradient-to-r from-amber-500 to-orange-500',
++      trackColor: 'bg-amber-50',
++    },
++  ];
+ 
+   return (
+-    <div className="min-h-screen px-4 sm:px-6 py-4 space-y-6" style={{ backgroundColor: pageTheme.background }}>
++    <div className="min-h-screen px-4 sm:px-6 py-4 space-y-8" style={{ background: pageTheme.background }}>
+     <PageTransition>
+-      <Card className="border shadow-sm" style={{ borderColor: pageTheme.cardBorder }}>
+-        <CardContent className="p-4 sm:p-6 bg-gradient-to-r from-[#fff5f3] to-[#fff8fa]">
++      <Card className="overflow-hidden border-0 shadow-[0_18px_45px_rgba(31,41,55,0.16)]">
++        <CardContent className="relative p-4 sm:p-6 text-white" style={{ background: pageTheme.hero }}>
+           <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-6">
+             <div className="flex items-start gap-3 sm:gap-4 min-w-0">
+-              <Avatar className="h-14 w-14 sm:h-16 sm:w-16 border border-[#f1d4d0] shrink-0">
++              <Avatar className="h-14 w-14 sm:h-16 sm:w-16 border-2 border-white/35 shadow-lg shrink-0">
+                 <AvatarImage src={avatarSrc ?? '/placeholder.svg'} alt={user?.name} />
+-                <AvatarFallback className="bg-[#8b0000] text-white">
++                <AvatarFallback className="bg-white/15 text-white">
+                   {user?.name?.charAt(0) || 'H'}
+                 </AvatarFallback>
+               </Avatar>
+               <div className="min-w-0">
+-                <p className="text-xs tracking-[0.24em] uppercase text-[#9e7f30] font-semibold">Head of Department</p>
+-                <h1 className="text-2xl sm:text-3xl font-bold text-[#8b0000] mt-1 break-words">
++                <p className="text-xs tracking-[0.24em] uppercase text-amber-200 font-semibold">Head of Department</p>
++                <h1 className="text-2xl sm:text-3xl font-bold text-white mt-1 break-words">
+                   {getGreeting()}, {user?.name}
+                 </h1>
+-                <p className="text-xs sm:text-sm text-stone-600 mt-1">ECE Department · R.K.V College of Engineering</p>
+-                <p className="text-xs text-stone-500 mt-2">Last sync: {generatedAt}</p>
++                <p className="text-xs sm:text-sm text-white/80 mt-1">ECE Department - R.K.V College of Engineering</p>
++                <p className="text-xs text-white/65 mt-2">Last sync: {generatedAt}</p>
+               </div>
+             </div>
+ 
+             <div className="flex w-full lg:w-auto flex-col sm:flex-row gap-2">
+               <Button
+                 variant="outline"
+-                className="w-full sm:w-auto border-[#d7b5af] text-[#8b0000]"
++                className="w-full sm:w-auto border-white/30 bg-white/10 text-white hover:bg-white/20 hover:text-white"
+                 onClick={() => navigate('/dashboard/settings')}
+               >
+                 Export Report
+               </Button>
+               <Button
+-                className="w-full sm:w-auto bg-[#8b0000] hover:bg-[#7a0000]"
++                className="w-full sm:w-auto bg-amber-300 text-[#44110f] hover:bg-amber-200"
+                 onClick={() => navigate('/dashboard/analytics')}
+               >
+                 Analytics Dashboard
+@@ -423,14 +506,14 @@ const HodDashboard: React.FC = () => {
+             </div>
+           </div>
+ 
+-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-6">
++          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mt-8">
+             {headerStats.map((item) => (
+-              <div key={item.label} className="rounded-lg border border-[#f0e2df] bg-white/90 px-4 py-3">
+-                <div className="flex items-center gap-2 text-xs text-stone-500">
+-                  <item.icon className={`h-4 w-4 ${item.color}`} />
++              <div key={item.label} className={`rounded-lg border ${item.border} bg-white/10 px-4 py-3 backdrop-blur-sm`}>
++                <div className="flex items-center gap-2 text-xs text-white/75">
++                  <item.icon className={`h-4 w-4 ${item.iconColor}`} />
+                   {item.label}
+                 </div>
+-                <div className="text-base sm:text-lg font-semibold text-stone-800 mt-1">{item.value}</div>
++                <div className={`text-base sm:text-lg font-semibold ${item.valueColor} mt-1`}>{item.value}</div>
+               </div>
+             ))}
+           </div>
+@@ -443,99 +526,96 @@ const HodDashboard: React.FC = () => {
+         </Card>
+       ) : null}
+ 
+-      <StaggerContainer className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
++      <StaggerContainer className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-5">
+         {metricCards.map((metric) => (
+           <StaggerItem key={metric.title}>
+-            <Card className={`border-l-4 ${metric.border} shadow-sm`}>
++            <Card className="relative overflow-hidden border border-white/80 bg-white/95 shadow-[0_10px_28px_rgba(15,23,42,0.08)]">
++              <div className={`absolute inset-x-0 top-0 h-1 ${metric.accentLine}`} />
+               <CardHeader className="pb-2">
+                 <div className="flex items-center justify-between">
+-                  <CardTitle className="text-sm text-stone-600 uppercase tracking-wide">{metric.title}</CardTitle>
++                  <CardTitle className="text-sm text-slate-600 uppercase tracking-wide">{metric.title}</CardTitle>
+                   <div className={`h-9 w-9 rounded-md ${metric.iconBg} flex items-center justify-center`}>
+                     <metric.icon className={`h-4 w-4 ${metric.iconColor}`} />
+                   </div>
+                 </div>
+               </CardHeader>
+               <CardContent>
+-                <div className="text-3xl sm:text-4xl font-bold text-stone-900">
++                <div className={`text-3xl sm:text-4xl font-bold ${metric.valueColor}`}>
+                   <CountUp end={parseInt(metric.value, 10) || 0} duration={1.2} />
+                 </div>
+-                <p className="text-xs text-stone-500 mt-1">{metric.subtitle}</p>
++                <p className="text-xs text-slate-500 mt-1">{metric.subtitle}</p>
+               </CardContent>
+             </Card>
+           </StaggerItem>
+         ))}
+       </StaggerContainer>
+ 
+-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+-        <Card className="shadow-sm border-t-4 border-t-blue-500">
++      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
++        <Card className="overflow-hidden border border-[#dbe5ef] bg-white/95 shadow-[0_12px_32px_rgba(15,23,42,0.08)]">
++          <div className="h-1 bg-gradient-to-r from-blue-600 via-cyan-500 to-emerald-500" />
+           <CardHeader>
+-            <CardTitle className="text-blue-700 flex items-center gap-2">
++            <CardTitle className="text-blue-800 flex items-center gap-2">
+               <BarChart3 className="h-5 w-5" /> Year-wise Student Distribution
+             </CardTitle>
+             <CardDescription>Current student count across all years</CardDescription>
+           </CardHeader>
+           <CardContent>
+             {yearWiseData.length === 0 ? (
+-              <div className="h-[260px] flex items-center justify-center text-sm text-stone-500">
++              <div className="h-[260px] flex items-center justify-center text-sm text-slate-500">
+                 No enrollment data found.
+               </div>
+             ) : (
+               <ResponsiveContainer width="100%" height={260}>
+                 <BarChart data={yearWiseData}>
+-                  <CartesianGrid strokeDasharray="3 3" stroke="#eee6e3" />
++                  <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+                   <XAxis dataKey="year" stroke="#64748b" />
+                   <YAxis stroke="#64748b" />
+                   <Tooltip
+                     contentStyle={{
+                       borderRadius: 8,
+-                      border: '1px solid #e5d5d1',
+-                      backgroundColor: '#fffaf9',
++                      border: '1px solid #dbe5ef',
++                      backgroundColor: '#ffffff',
+                     }}
+                   />
+-                  <Bar dataKey="avgMarks" fill="#8b0000" radius={[6, 6, 0, 0]} />
++                  <Bar dataKey="students" name="Students" radius={[6, 6, 0, 0]}>
++                    {yearWiseData.map((entry, index) => (
++                      <Cell key={`year-bar-${entry.year}`} fill={chartBarColors[index % chartBarColors.length]} />
++                    ))}
++                  </Bar>
+                 </BarChart>
+               </ResponsiveContainer>
+             )}
+           </CardContent>
+         </Card>
+ 
+-        <Card className="shadow-sm border-t-4 border-t-emerald-500">
++        <Card className="overflow-hidden border border-[#dbe5ef] bg-white/95 shadow-[0_12px_32px_rgba(15,23,42,0.08)]">
++          <div className="h-1 bg-gradient-to-r from-emerald-600 via-teal-400 to-amber-400" />
+           <CardHeader>
+             <div className="flex items-center justify-between">
+-              <CardTitle className="text-emerald-700">Academic Performance</CardTitle>
+-              <Badge className="bg-emerald-50 text-emerald-700 border border-emerald-100">Live</Badge>
++              <CardTitle className="text-emerald-800">Academic Performance</CardTitle>
++              <Badge className="bg-emerald-600 text-white border border-emerald-500">Live</Badge>
+             </div>
+             <CardDescription>Overall department performance metrics</CardDescription>
+           </CardHeader>
+           <CardContent className="space-y-5">
+-            <div>
+-              <div className="flex justify-between text-sm mb-2">
+-                <span className="text-stone-600">Average Attendance</span>
+-                <span className="font-semibold text-blue-700">{formatPercent(overview?.avgAttendance)}</span>
+-              </div>
+-              <Progress value={Number(overview?.avgAttendance ?? 0)} />
+-            </div>
+-            <div>
+-              <div className="flex justify-between text-sm mb-2">
+-                <span className="text-stone-600">Pass Rate</span>
+-                <span className="font-semibold text-emerald-700">{formatPercent(overview?.passRate)}</span>
+-              </div>
+-              <Progress value={Number(overview?.passRate ?? 0)} />
+-            </div>
+-            <div>
+-              <div className="flex justify-between text-sm mb-2">
+-                <span className="text-stone-600">Internship Approval</span>
+-                <span className="font-semibold text-amber-700">{formatPercent(overview?.internshipApprovalRate)}</span>
++            {performanceRows.map((row) => (
++              <div key={row.label}>
++                <div className="flex justify-between text-sm mb-2">
++                  <span className="text-slate-600">{row.label}</span>
++                  <span className={`font-semibold ${row.textColor}`}>{formatPercent(row.value)}</span>
++                </div>
++                <div className={`h-3 w-full overflow-hidden rounded-full ${row.trackColor}`}>
++                  <div className={`h-full rounded-full ${row.barColor}`} style={{ width: `${row.value}%` }} />
++                </div>
+               </div>
+-              <Progress value={Number(overview?.internshipApprovalRate ?? 0)} />
+-            </div>
++            ))}
+             <div className="flex items-center justify-between text-sm">
+-              <span className="text-stone-600">Research Publications</span>
++              <span className="text-slate-600">Research Publications</span>
+               <span className="font-semibold text-violet-700">{publicationCount}</span>
+             </div>
+-            <div className="rounded-lg border border-emerald-100 bg-emerald-50 px-4 py-3">
+-              <div className="text-sm font-semibold text-emerald-700">Department performing above average</div>
+-              <div className="text-xs text-emerald-600 mt-1">
++            <div className="rounded-lg border border-emerald-200 bg-gradient-to-r from-emerald-50 to-blue-50 px-4 py-3">
++              <div className="text-sm font-semibold text-emerald-800">Department performing above average</div>
++              <div className="text-xs text-emerald-700 mt-1">
+                 Ranking #{overview?.departmentRank ?? 2} among all departments this semester
+               </div>
+             </div>
+@@ -544,19 +624,19 @@ const HodDashboard: React.FC = () => {
+       </div>
+ 
+       <div className="grid grid-cols-1 xl:grid-cols-[2.2fr_1fr] gap-5">
+-        <Card className="relative overflow-hidden rounded-[22px] border border-[#eee5e3] bg-white shadow-[0_6px_24px_rgba(15,23,42,0.06)]">
+-          <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#92000a] via-[#c53445] to-[#ee96a1]" />
++        <Card className="relative overflow-hidden border border-[#dbe5ef] bg-white/95 shadow-[0_12px_32px_rgba(15,23,42,0.08)]">
++          <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#7f1d1d] via-[#be123c] to-[#f59e0b]" />
+           <CardHeader className="pt-6 sm:pt-8 pb-4">
+             <div className="flex flex-wrap items-center justify-between gap-3">
+-              <CardTitle className="text-[#8b0000] flex items-center gap-3 text-xl sm:text-2xl">
+-                <span className="h-9 w-9 rounded-xl bg-[#fff0f1] flex items-center justify-center">
+-                  <Activity className="h-5 w-5 text-[#8b0000]" />
++              <CardTitle className="text-[#7f1d1d] flex items-center gap-3 text-xl sm:text-2xl">
++                <span className="h-9 w-9 rounded-lg bg-rose-50 flex items-center justify-center">
++                  <Activity className="h-5 w-5 text-[#be123c]" />
+                 </span>
+                 Recent Activities
+               </CardTitle>
+               <button
+                 type="button"
+-                className="rounded-full border border-[#f2d2d5] bg-[#fff3f5] px-3 py-1 text-xs sm:text-sm font-semibold text-[#bf4a55] transition hover:bg-[#ffe9ed]"
++                className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs sm:text-sm font-semibold text-rose-700 transition hover:bg-rose-100"
+                 onClick={() => void fetchDashboard(true)}
+                 disabled={refreshing}
+               >
+@@ -569,7 +649,7 @@ const HodDashboard: React.FC = () => {
+           </CardHeader>
+           <CardContent className="pb-6 min-h-[360px] sm:min-h-[480px]">
+             {activities.length === 0 ? (
+-              <div className="h-[260px] sm:h-[340px] flex items-center justify-center rounded-2xl border border-dashed border-[#ead9d5] text-sm text-stone-500">
++              <div className="h-[260px] sm:h-[340px] flex items-center justify-center rounded-lg border border-dashed border-[#dbe5ef] text-sm text-slate-500">
+                 No recent activity available.
+               </div>
+             ) : (
+@@ -581,24 +661,24 @@ const HodDashboard: React.FC = () => {
+                   return (
+                     <div
+                       key={activityItem.id}
+-                      className="rounded-2xl border border-[#efe8e5] bg-[#fffdfd] p-4 shadow-[0_2px_8px_rgba(15,23,42,0.03)]"
++                      className="rounded-lg border border-[#e2e8f0] bg-white p-4 shadow-[0_4px_14px_rgba(15,23,42,0.05)]"
+                     >
+                       <div className="flex items-start gap-3">
+-                        <div className="h-11 w-11 rounded-xl bg-[#e9f1ff] flex items-center justify-center shrink-0">
+-                          <FileText className="h-5 w-5 text-[#4f87e5]" />
++                        <div className="h-11 w-11 rounded-lg bg-blue-50 flex items-center justify-center shrink-0">
++                          <FileText className="h-5 w-5 text-blue-700" />
+                         </div>
+                         <div className="flex-1 min-w-0">
+                           <div className="flex flex-wrap items-center justify-between gap-2">
+-                            <p className="text-base sm:text-lg font-bold text-[#1f2937]">{activityItem.action}</p>
+-                            <span className="rounded-full bg-[#f8f7f5] px-3 py-1 text-xs text-stone-500 border border-[#eee9e7]">
++                            <p className="text-base sm:text-lg font-bold text-slate-900">{activityItem.action}</p>
++                            <span className="rounded-full bg-slate-50 px-3 py-1 text-xs text-slate-500 border border-slate-200">
+                               {formatActivityTime(activityItem.created_at)}
+                             </span>
+                           </div>
+ 
+                           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+-                            <p className="text-sm font-semibold text-stone-700">{parsed.student || 'Student record updated'}</p>
++                            <p className="text-sm font-semibold text-slate-700">{parsed.student || 'Student record updated'}</p>
+                             {parsed.subject ? (
+-                              <span className="rounded-full border border-[#ece8e7] bg-[#fafafa] px-2.5 py-1 text-xs text-stone-600">
++                              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs text-slate-600">
+                                 {parsed.subject}
+                               </span>
+                             ) : null}
+@@ -607,19 +687,19 @@ const HodDashboard: React.FC = () => {
+                           {hasMarkChange || parsed.exam ? (
+                             <div className="mt-2 flex flex-wrap items-center gap-2">
+                               {parsed.exam ? (
+-                                <span className="rounded-md bg-[#eef2ff] px-2 py-1 text-xs font-semibold text-[#4f46e5]">
++                                <span className="rounded-md bg-violet-50 px-2 py-1 text-xs font-semibold text-violet-700">
+                                   {parsed.exam}
+                                 </span>
+                               ) : null}
+                               {hasMarkChange ? (
+-                                <span className="rounded-md bg-[#eaf9f4] px-2 py-1 text-xs font-semibold text-[#0f766e]">
++                                <span className="rounded-md bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-700">
+                                   {parsed.previous} {'->'} {parsed.next}
+                                 </span>
+                               ) : null}
+                             </div>
+                           ) : null}
+ 
+-                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-stone-500">
++                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                             <span className="italic">{parsed.actor ? `By ${parsed.actor}` : 'By system'}</span>
+                             {parsed.fromDate || parsed.toDate ? (
+                               <span>
+@@ -638,12 +718,12 @@ const HodDashboard: React.FC = () => {
+           </CardContent>
+         </Card>
+ 
+-        <Card className="relative overflow-hidden rounded-[22px] border border-[#eee5e3] bg-white shadow-[0_6px_24px_rgba(15,23,42,0.06)]">
+-          <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#b38706] via-[#d6a417] to-[#f1d465]" />
++        <Card className="relative overflow-hidden border border-[#dbe5ef] bg-white/95 shadow-[0_12px_32px_rgba(15,23,42,0.08)]">
++          <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#1d4ed8] via-[#14b8a6] to-[#f59e0b]" />
+           <CardHeader className="pt-6 sm:pt-8 pb-4">
+-            <CardTitle className="text-[#8b0000] flex items-center gap-3 text-xl sm:text-2xl">
+-              <span className="h-9 w-9 rounded-xl bg-[#fff0f1] flex items-center justify-center">
+-                <Zap className="h-5 w-5 text-[#8b0000]" />
++            <CardTitle className="text-blue-900 flex items-center gap-3 text-xl sm:text-2xl">
++              <span className="h-9 w-9 rounded-lg bg-blue-50 flex items-center justify-center">
++                <Zap className="h-5 w-5 text-blue-700" />
+               </span>
+               Quick Actions
+             </CardTitle>
+@@ -654,20 +734,20 @@ const HodDashboard: React.FC = () => {
+               <button
+                 key={action.label}
+                 type="button"
+-                className="w-full rounded-2xl border border-[#f1ebea] bg-[#fffefd] px-4 py-4 text-left transition hover:border-[#e8dcda] hover:bg-[#fffcfb]"
++                className={`w-full rounded-lg border border-[#e2e8f0] bg-white px-4 py-4 text-left transition ${action.hover}`}
+                 onClick={() => navigate(action.path)}
+               >
+                 <div className="flex items-center justify-between gap-3">
+                   <div className="flex items-center gap-3 min-w-0">
+-                    <div className={`h-10 w-10 rounded-xl ${action.iconBg} flex items-center justify-center shrink-0`}>
++                    <div className={`h-10 w-10 rounded-lg ${action.iconBg} flex items-center justify-center shrink-0`}>
+                       <action.icon className={`h-5 w-5 ${action.iconColor}`} />
+                     </div>
+                     <div className="min-w-0">
+-                      <p className="text-base sm:text-lg font-semibold text-stone-800 truncate">{action.label}</p>
+-                      <p className="text-xs sm:text-sm text-stone-500 truncate">{action.description}</p>
++                      <p className="text-base sm:text-lg font-semibold text-slate-900 truncate">{action.label}</p>
++                      <p className="text-xs sm:text-sm text-slate-500 truncate">{action.description}</p>
+                     </div>
+                   </div>
+-                  <ChevronRight className="h-5 w-5 text-stone-300 shrink-0" />
++                  <ChevronRight className="h-5 w-5 text-slate-300 shrink-0" />
+                 </div>
+               </button>
+             ))}
+diff --git a/src/contexts/AuthContext.tsx b/src/contexts/AuthContext.tsx
+index 2dd2528..a91592c 100644
+--- a/src/contexts/AuthContext.tsx
++++ b/src/contexts/AuthContext.tsx
+@@ -22,6 +22,7 @@ interface BackendAuthResponse {
+     profile_image?: string;
+     profileImage?: string;
+     id: number | string;
++    alumniProfileNeedsSetup?: boolean;
+   };
+ }
+ 
+@@ -188,8 +189,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
+ 
+     void configureInactivityTimeout(sanitizedUser, token);
+ 
+-    const targetRoute =
+-      dashboardRoutes[sanitizedUser.role as keyof typeof dashboardRoutes] || '/dashboard';
++    const targetRoute = normalizedUserInfo.alumniProfileNeedsSetup
++      ? '/dashboard/alumni/profile'
++      : dashboardRoutes[sanitizedUser.role as keyof typeof dashboardRoutes] || '/dashboard';
+     navigate(targetRoute, { replace: true });
+ 
+     if (typeof window !== 'undefined' && 'Notification' in window) {
+@@ -237,13 +239,43 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
+               throw new Error('Token verification failed');
+             }
+ 
+-            const data = await response.json().catch(() => ({}));
++            const data = (await response.json().catch(() => ({}))) as Partial<BackendAuthResponse>;
++            let activeUser = parsed;
++
++            if (data.user) {
++              const normalizedUserInfo = { ...data.user } as BackendAuthResponse['user'];
++
++              if ('profile_image' in normalizedUserInfo) {
++                normalizedUserInfo.profileImage = normalizedUserInfo.profile_image;
++                delete normalizedUserInfo.profile_image;
++              }
++
++              const id = Number(normalizedUserInfo.id);
++              if (!Number.isNaN(id)) {
++                activeUser = { ...normalizedUserInfo, id };
++                localStorage.setItem('user', JSON.stringify(activeUser));
++                setUser(activeUser);
++
++                if (activeUser.profileImage) {
++                  cacheProfileImage(activeUser.profileImage);
++                }
++              }
++            }
++
+             if (data.token) {
+               localStorage.setItem('token', data.token);
+             }
+ 
+             const activeToken = data.token || token;
+-            void configureInactivityTimeout(parsed, activeToken);
++            void configureInactivityTimeout(activeUser, activeToken);
++
++            if (data.user?.alumniProfileNeedsSetup) {
++              navigate('/dashboard/alumni/profile', { replace: true });
++            } else if (activeUser.role !== parsed.role) {
++              const targetRoute =
++                dashboardRoutes[activeUser.role as keyof typeof dashboardRoutes] || '/dashboard';
++              navigate(targetRoute, { replace: true });
++            }
+           }
+         } catch {
+           performLogout('/login');
